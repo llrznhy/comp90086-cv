@@ -20,7 +20,7 @@ def parse_args():
                         help='Path to model checkpoint (best.pth)')
     parser.add_argument('--architecture', type=str, default='resnet50',
                         choices=['resnet18', 'resnet34', 'resnet50', 'resnet101', 'resnet152',
-                                'inception_v3', 'vgg16', 'vgg19', 'efficientnet_b0', 'efficientnet_b1'],
+                                'inception_v3', 'inception_v3_dual_attn', 'vgg16', 'vgg19', 'efficientnet_b0', 'efficientnet_b1'],
                         help='Model architecture (must match training)')
     parser.add_argument('--dropout', type=float, default=0.5,
                         help='Dropout rate (must match training)')
@@ -30,6 +30,10 @@ def parse_args():
                         help='Path to test data directory')
     parser.add_argument('--image_size', type=int, default=224,
                         help='Input image size (must match training)')
+    parser.add_argument('--crop_food', action='store_true',
+                        help='Crop to food region based on height mask (must match training)')
+    parser.add_argument('--use_normals', action='store_true',
+                        help='Append surface normals computed from depth (must match training)')
     
     # Output arguments
     parser.add_argument('--output_csv', type=str, default='submission.csv',
@@ -38,6 +42,9 @@ def parse_args():
     # Device arguments
     parser.add_argument('--device', type=str, default='auto',
                         help='Device to use (auto, cpu, cuda)')
+
+    parser.add_argument('--dual_stream', action='store_true',
+                    help='Use dual-stream attention network (must match training)')
     
     return parser.parse_args()
 
@@ -53,7 +60,7 @@ def setup_device(device_arg: str) -> torch.device:
     return device
 
 
-def load_model(checkpoint_path: str, architecture: str, dropout: float, device: torch.device) -> nn.Module:
+def load_model(checkpoint_path: str, architecture: str, dropout: float, device: torch.device, dual_stream: bool = False, use_normals: bool = False) -> nn.Module:
     """
     Load trained model from checkpoint.
     
@@ -69,9 +76,10 @@ def load_model(checkpoint_path: str, architecture: str, dropout: float, device: 
     # Create model with same architecture as training
     model = build_model(
         architecture=architecture,
-        in_channels=5,  # RGB + Depth + Height
+        in_channels=(8 if use_normals else 5),  # RGB + Depth + Height (+ Normals)
         dropout=dropout,
-        pretrained=False
+        pretrained=False,
+        # dual_stream=dual_stream
     )
     
     # Load checkpoint
@@ -90,7 +98,7 @@ def load_model(checkpoint_path: str, architecture: str, dropout: float, device: 
     return model
 
 
-def create_test_dataset(test_dir: str, image_size: int) -> RGBDCalorieDataset:
+def create_test_dataset(test_dir: str, image_size: int, crop_food: bool = False, use_normals: bool = False) -> RGBDCalorieDataset:
     """
     Create test dataset by scanning test directory for available samples.
     
@@ -132,7 +140,9 @@ def create_test_dataset(test_dir: str, image_size: int) -> RGBDCalorieDataset:
         data_dir=test_dir,
         csv_path=temp_csv.name,
         image_size=image_size,
-        augment=False  # No augmentation for prediction
+        augment=False,  # No augmentation for prediction
+        crop_food=crop_food,
+        use_normals=use_normals
     )
     
     # Store temp file path for cleanup
@@ -176,9 +186,12 @@ def predict(model: nn.Module, dataset: RGBDCalorieDataset, device: torch.device,
             sample_ids = batch["id"]
             
             # Forward pass
-            outputs = model(images)
+            # outputs = model(images)
             
-            # Convert predictions to CPU and extract values
+            # # Convert predictions to CPU and extract values
+            # predicted_values = outputs.squeeze(-1).cpu().tolist()
+            outputs = model(images)
+            outputs = torch.clamp(outputs, min=1.0)
             predicted_values = outputs.squeeze(-1).cpu().tolist()
             
             # Store predictions with sample IDs
@@ -220,11 +233,11 @@ def main():
     
     # Load trained model
     print("Loading trained model...")
-    model = load_model(args.checkpoint, args.architecture, args.dropout, device)
+    model = load_model(args.checkpoint, args.architecture, args.dropout, device, dual_stream=args.dual_stream, use_normals=args.use_normals)
     
     # Create test dataset
     print("Loading test data...")
-    test_dataset = create_test_dataset(args.test_dir, args.image_size)
+    test_dataset = create_test_dataset(args.test_dir, args.image_size, crop_food=args.crop_food, use_normals=args.use_normals)
     print(f"Test samples: {len(test_dataset)}")
     
     # Generate predictions

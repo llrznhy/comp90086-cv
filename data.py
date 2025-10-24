@@ -3,10 +3,12 @@ import numpy as np
 import cv2
 import pandas as pd
 from torch.utils.data import Dataset, DataLoader
-from typing import Dict, List, Tuple, MutableMapping
+from typing import Dict, List, Tuple, MutableMapping, Optional
 from pathlib import Path
 import torchvision.transforms as transforms
 from PIL import Image
+import torchvision.transforms.functional as F
+import random
 
 
 class RGBDCalorieDataset(Dataset):
@@ -26,7 +28,9 @@ class RGBDCalorieDataset(Dataset):
         augment: bool = True,
         skip_corrupted: bool = True,
         subset_indices: list = None,
-        subset_sample_ids: list = None
+        subset_sample_ids: list = None,
+        crop_food: bool = False,
+        use_normals: bool = False
     ):
         """
         Initialize the dataset.
@@ -50,6 +54,8 @@ class RGBDCalorieDataset(Dataset):
         self.rgb_std = torch.tensor(rgb_std).view(3, 1, 1)
         self.augment = augment
         self.skip_corrupted = skip_corrupted
+        self.crop_food = crop_food
+        self.use_normals = use_normals
         
         # Load calorie labels
         self.labels_df = pd.read_csv(csv_path)
@@ -103,11 +109,49 @@ class RGBDCalorieDataset(Dataset):
         depth_cm = depth_np.astype(np.float32) / 100.0  # Convert to centimeters
         plate_depth = float(np.percentile(depth_cm, self.height_percentile))
         height_cm = np.clip(plate_depth - depth_cm, a_min=0.0, a_max=None)
+
+        # crop food region based on height (reduce background and plate interference)
+        if self.crop_food:
+            h_mask = (height_cm > 0.005).astype(np.uint8)  # above plate 5mm is considered food
+            if h_mask.any():
+                ys, xs = np.where(h_mask > 0)
+                y0, y1 = ys.min(), ys.max() + 1
+                x0, x1 = xs.min(), xs.max() + 1
+                # boundary tolerance
+                pad = int(0.03 * self.image_size)
+                y0 = max(0, y0 - pad); y1 = min(h_mask.shape[0], y1 + pad)
+                x0 = max(0, x0 - pad); x1 = min(h_mask.shape[1], x1 + pad)
+                rgb_np = cv2.resize(rgb_np, (self.image_size, self.image_size))
+                depth_cm = cv2.resize(depth_cm, (self.image_size, self.image_size))
+                height_cm = cv2.resize(height_cm, (self.image_size, self.image_size))
+                rgb_np = rgb_np[y0:y1, x0:x1]
+                depth_cm = depth_cm[y0:y1, x0:x1]
+                height_cm = height_cm[y0:y1, x0:x1]
+                # crop and resize back to network input size
+                rgb_np = cv2.resize(rgb_np, (self.image_size, self.image_size))
+                depth_cm = cv2.resize(depth_cm, (self.image_size, self.image_size))
+                height_cm = cv2.resize(height_cm, (self.image_size, self.image_size))
         
         # Convert to tensors and normalize
         rgb = torch.from_numpy(rgb_np).permute(2, 0, 1).float() / 255.0
         depth = torch.from_numpy(depth_cm).unsqueeze(0)
         height = torch.from_numpy(height_cm).unsqueeze(0)
+
+        # estimate surface normals (nx, ny, nz) from depth
+        normals = None
+        if self.use_normals:
+            # use numpy gradient estimation and normalize
+            dzdy, dzdx = np.gradient(depth_cm)
+            nx = -dzdx
+            ny = -dzdy
+            nz = np.ones_like(depth_cm)
+            norm = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-6
+            nx /= norm; ny /= norm; nz /= norm
+            # map to [0,1]
+            nx01 = (nx + 1.0) * 0.5
+            ny01 = (ny + 1.0) * 0.5
+            nz01 = (nz + 1.0) * 0.5
+            normals = torch.from_numpy(np.stack([nx01, ny01, nz01], axis=0)).float()
         
         # Apply data augmentation
         if self.augment_transform is not None:
@@ -118,8 +162,11 @@ class RGBDCalorieDataset(Dataset):
         depth_norm = self.normalize_depth(depth)
         height_norm = height / (height.max() + 1e-6)
         
-        # Channel concatenation: RGB(3) + Depth(1) + Height(1) = 5 channels
-        image = torch.cat([rgb, depth_norm, height_norm], dim=0)
+        # Channel concatenation
+        if self.use_normals and normals is not None:
+            image = torch.cat([rgb, depth_norm, height_norm, normals], dim=0)
+        else:
+            image = torch.cat([rgb, depth_norm, height_norm], dim=0)
         
         # Get calorie label
         calorie = self.labels_df[self.labels_df['ID'] == sample_id]['Value'].iloc[0]
@@ -238,35 +285,60 @@ class RGBDCalorieDataset(Dataset):
         depth_image = cv2.resize(depth_image, (self.image_size, self.image_size))
         return depth_image
     
-    def apply_augmentations(self, rgb: torch.Tensor, depth: torch.Tensor, height: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Apply data augmentation to RGB, depth, and height tensors.
+    # def apply_augmentations(self, rgb: torch.Tensor, depth: torch.Tensor, height: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    #     """
+    #     Apply data augmentation to RGB, depth, and height tensors.
         
-        Args:
-            rgb: RGB tensor (3, H, W)
-            depth: Depth tensor (1, H, W)
-            height: Height tensor (1, H, W)
+    #     Args:
+    #         rgb: RGB tensor (3, H, W)
+    #         depth: Depth tensor (1, H, W)
+    #         height: Height tensor (1, H, W)
             
-        Returns:
-            Augmented tensors
-        """
-        # Convert tensors to PIL Images for augmentation
+    #     Returns:
+    #         Augmented tensors
+    #     """
+    #     # Convert tensors to PIL Images for augmentation
+    #     rgb_pil = transforms.ToPILImage()(rgb)
+        
+    #     # Apply augmentation to RGB
+    #     if self.augment_transform is not None:
+    #         rgb_pil = self.augment_transform(rgb_pil)
+        
+    #     # Convert back to tensor
+    #     rgb_aug = transforms.ToTensor()(rgb_pil)
+        
+    #     # Apply same augmentation to depth and height
+    #     # For simplicity, we'll apply horizontal flip if it was applied to RGB
+    #     if torch.rand(1) < 0.5:  # Random horizontal flip
+    #         depth = torch.flip(depth, dims=[2])
+    #         height = torch.flip(height, dims=[2])
+        
+    #     return rgb_aug, depth, height
+    def apply_augmentations(self, rgb: torch.Tensor, depth: torch.Tensor, height: torch.Tensor):
+        # Convert CHW -> HWC for PIL (only for color jittering); use F for geometric transforms to sync all three channels
         rgb_pil = transforms.ToPILImage()(rgb)
-        
-        # Apply augmentation to RGB
-        if self.augment_transform is not None:
-            rgb_pil = self.augment_transform(rgb_pil)
-        
-        # Convert back to tensor
-        rgb_aug = transforms.ToTensor()(rgb_pil)
-        
-        # Apply same augmentation to depth and height
-        # For simplicity, we'll apply horizontal flip if it was applied to RGB
-        if torch.rand(1) < 0.5:  # Random horizontal flip
+
+        # sample once random parameters - all three channels share the same parameters
+        do_hflip = random.random() < 0.5
+        angle = random.uniform(-10, 10)  # same as RandomRotation(±10 degrees)
+
+        # color jitter only affects RGB, not Depth/Height
+        color_jitter = transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1)
+        rgb_pil = color_jitter(rgb_pil)
+        rgb = transforms.ToTensor()(rgb_pil)
+
+        # geometric augmentation: apply to all three channels
+        if do_hflip:
+            rgb   = torch.flip(rgb,   dims=[2])  # horizontal flip: width dimension
             depth = torch.flip(depth, dims=[2])
-            height = torch.flip(height, dims=[2])
-        
-        return rgb_aug, depth, height
+            height= torch.flip(height,dims=[2])
+
+        # rotation needs to use affine/rotate, all three channels use the same parameters (note: Tensor version rotate expects CHW)
+        rgb   = F.rotate(rgb,   angle, interpolation=transforms.InterpolationMode.BILINEAR)   # continuous values
+        depth = F.rotate(depth, angle, interpolation=transforms.InterpolationMode.NEAREST)
+        height= F.rotate(height,angle, interpolation=transforms.InterpolationMode.NEAREST)
+
+        return rgb, depth, height
     
     def normalize_depth(self, depth: torch.Tensor) -> torch.Tensor:
         """
@@ -296,8 +368,11 @@ def create_dataloaders(
     image_size: int = 224,
     augment_train: bool = True,
     val_split: float = 0.2,
-    random_seed: int = 42
-) -> Tuple[DataLoader, DataLoader]:
+    random_seed: int = 42,
+    use_all_for_train: bool = False,
+    crop_food: bool = False,
+    use_normals: bool = False
+) -> Tuple[DataLoader, Optional[DataLoader]]:
     """
     Create training and validation data loaders.
     
@@ -311,10 +386,37 @@ def create_dataloaders(
         augment_train: Whether to apply augmentation to training data
         val_split: Fraction of data to use for validation (when val_csv is None)
         random_seed: Random seed for reproducible splits
+        use_all_for_train: If True, use all data for training without validation split
         
     Returns:
-        Tuple of (train_loader, val_loader)
+        Tuple of (train_loader, val_loader). val_loader is None if use_all_for_train=True
     """
+    # new: use all data for training without validation split
+    if use_all_for_train:
+        print("Using all data for training (no validation split)")
+        
+        train_dataset = RGBDCalorieDataset(
+            data_dir=data_dir,
+            csv_path=train_csv,
+            image_size=image_size,
+            augment=augment_train,
+            skip_corrupted=True,
+            crop_food=crop_food,
+            use_normals=use_normals
+        )
+        
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=True,
+            drop_last=True
+        )
+        
+        print(f"Training samples: {len(train_dataset)}")
+        return train_loader, None
+    
     if val_csv is None:
         # Split the training data into train/val
         print(f"Splitting dataset: {val_split*100:.1f}% for validation, {(1-val_split)*100:.1f}% for training")
@@ -325,7 +427,9 @@ def create_dataloaders(
             csv_path=train_csv,
             image_size=image_size,
             augment=False,  # We'll handle augmentation separately
-            skip_corrupted=True
+            skip_corrupted=True,
+            crop_food=crop_food,
+            use_normals=use_normals
         )
         
         # Split the validated sample IDs
@@ -344,7 +448,9 @@ def create_dataloaders(
             image_size=image_size,
             augment=augment_train,
             skip_corrupted=False,  # Skip validation - already done
-            subset_sample_ids=train_sample_ids
+            subset_sample_ids=train_sample_ids,
+            crop_food=crop_food,
+            use_normals=use_normals
         )
         
         val_dataset = RGBDCalorieDataset(
@@ -353,7 +459,9 @@ def create_dataloaders(
             image_size=image_size,
             augment=False,  # No augmentation for validation
             skip_corrupted=False,  # Skip validation - already done
-            subset_sample_ids=val_sample_ids
+            subset_sample_ids=val_sample_ids,
+            crop_food=crop_food,
+            use_normals=use_normals
         )
         
         print(f"Training samples: {len(train_dataset)}")
@@ -366,7 +474,9 @@ def create_dataloaders(
             csv_path=train_csv,
             image_size=image_size,
             augment=augment_train,
-            skip_corrupted=True
+            skip_corrupted=True,
+            crop_food=crop_food,
+            use_normals=use_normals
         )
         
         val_dataset = RGBDCalorieDataset(
@@ -374,7 +484,9 @@ def create_dataloaders(
             csv_path=val_csv,
             image_size=image_size,
             augment=False,  # No augmentation for validation
-            skip_corrupted=True
+            skip_corrupted=True,
+            crop_food=crop_food,
+            use_normals=use_normals
         )
     
     # Create data loaders

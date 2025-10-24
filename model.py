@@ -3,6 +3,9 @@ import torch.nn as nn
 import torchvision.models as models
 from typing import Dict, Any
 
+class Identity(nn.Module):
+    def forward(self, x):
+        return x
 
 def _make_first_conv(original_conv: nn.Conv2d, in_channels: int) -> nn.Conv2d:
     """
@@ -52,7 +55,8 @@ def build_resnet(arch: str, in_channels: int = 5, dropout: float = 0.5) -> nn.Mo
         nn.Linear(in_features, in_features // 2),
         nn.ReLU(inplace=True),
         nn.Dropout(dropout),
-        nn.Linear(in_features // 2, 1)  # Single output for calorie prediction
+        nn.Linear(in_features // 2, 1),  # Single output for calorie prediction
+        nn.Softplus() # ensure the output is positive
     )
     
     return model
@@ -71,8 +75,22 @@ def build_inceptionv3(in_channels: int = 5, dropout: float = 0.5) -> nn.Module:
     """
     model = models.inception_v3(weights=None, aux_logits=False)
     
-    # Modify the first convolutional layer
-    model.Conv2d_1a_3x3 = _make_first_conv(model.Conv2d_1a_3x3, in_channels)
+    # Modify the first convolutional block: Conv2d_1a_3x3 is BasicConv2d, need to replace inner conv
+    try:
+        first = model.Conv2d_1a_3x3.conv  # type: ignore[attr-defined]
+        model.Conv2d_1a_3x3.conv = nn.Conv2d(
+            in_channels=in_channels,
+            out_channels=first.out_channels,
+            kernel_size=first.kernel_size,
+            stride=first.stride,
+            padding=first.padding,
+            bias=first.bias is not None
+        )
+        # init
+        nn.init.kaiming_normal_(model.Conv2d_1a_3x3.conv.weight, mode='fan_out', nonlinearity='relu')
+    except AttributeError:
+        # compatible with different torchvision versions, raise a more specific error if structure is different
+        raise RuntimeError("Unexpected InceptionV3 first block type; expected BasicConv2d with '.conv'.")
     
     # Get the number of input features for the final layer
     in_features = model.fc.in_features
@@ -86,6 +104,93 @@ def build_inceptionv3(in_channels: int = 5, dropout: float = 0.5) -> nn.Module:
     )
     
     return model
+
+def _build_inception_vec_backbone(in_channels: int) -> tuple[nn.Module, int]:
+    # vector-level feature extractor based on InceptionV3 (no classifier head)
+    model = models.inception_v3(weights=None, aux_logits=False)
+    # 修改首层：BasicConv2d.conv
+    first = model.Conv2d_1a_3x3.conv  # type: ignore[attr-defined]
+    model.Conv2d_1a_3x3.conv = nn.Conv2d(
+        in_channels=in_channels,
+        out_channels=first.out_channels,
+        kernel_size=first.kernel_size,
+        stride=first.stride,
+        padding=first.padding,
+        bias=first.bias is not None
+    )
+    nn.init.kaiming_normal_(model.Conv2d_1a_3x3.conv.weight, mode='fan_out', nonlinearity='relu')
+
+    # record classifier input dimension, and remove fc to get global vector
+    feat_dim = model.fc.in_features
+    model.fc = Identity()
+    return model, feat_dim
+
+
+class DepthCNN(nn.Module):
+    # lightweight CNN, map depth branch (2 or more channels) to vector
+    def __init__(self, in_ch: int = 2, out_ch: int = 256):
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(in_ch, 32, kernel_size=5, stride=2, padding=2, bias=False),
+            nn.BatchNorm2d(32), nn.ReLU(inplace=True),
+
+            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(64), nn.ReLU(inplace=True),
+
+            nn.Conv2d(64, 128, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(128), nn.ReLU(inplace=True),
+
+            nn.Conv2d(128, out_ch, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(out_ch), nn.ReLU(inplace=True),
+        )
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        feat = self.features(x)
+        vec = self.pool(feat).flatten(1)  # (B, out_ch)
+        return vec
+
+
+class DualStreamInceptionAttention(nn.Module):
+    """
+    RGB: InceptionV3(backbone, no-fc) → r ∈ R^C
+    Depth: small CNN → d ∈ R^D
+    Attention: a = sigmoid(W d) ∈ (0,1)^C; r_att = a ⊙ r
+    Regress: concat[r_att, d] → head → y_hat (Softplus)
+    """
+    def __init__(self, rgb_in_channels: int = 3, depth_in_channels: int = 2, dropout: float = 0.5):
+        super().__init__()
+        self.rgb_backbone, rgb_dim = _build_inception_vec_backbone(rgb_in_channels)
+        self.depth_stream = DepthCNN(in_ch=depth_in_channels, out_ch=256)
+        self.att_fc = nn.Sequential(
+            nn.Linear(256, rgb_dim),
+            nn.Sigmoid()
+        )
+        fused_dim = rgb_dim + 256
+        self.head = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(fused_dim, fused_dim // 2),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(fused_dim // 2, 1),
+            nn.Softplus()  # output non-negative
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rgb = x[:, :3, :, :]
+        dh  = x[:, 3:, :, :]  # depth+height (if using normals, more channels will be included, the build function will pass in)
+        r_vec = self.rgb_backbone(rgb)         # (B, C)
+        d_vec = self.depth_stream(dh)          # (B, 256)
+        a = self.att_fc(d_vec)                 # (B, C) in (0,1)
+        r_att = r_vec * a
+        fused = torch.cat([r_att, d_vec], dim=1)
+        return self.head(fused)
+
+
+def build_inception_dual_attn(in_channels: int = 5, dropout: float = 0.5) -> nn.Module:
+    # split input into 3 + (in_channels-3)
+    depth_in = max(1, in_channels - 3)
+    return DualStreamInceptionAttention(rgb_in_channels=3, depth_in_channels=depth_in, dropout=dropout)
 
 
 def build_vgg(arch: str, in_channels: int = 5, dropout: float = 0.5) -> nn.Module:
@@ -186,6 +291,7 @@ def build_model(
         'resnet101': lambda: build_resnet('resnet101', in_channels, dropout),
         'resnet152': lambda: build_resnet('resnet152', in_channels, dropout),
         'inception_v3': lambda: build_inceptionv3(in_channels, dropout),
+        'inception_v3_dual_attn': lambda: build_inception_dual_attn(in_channels, dropout),
         'vgg11': lambda: build_vgg('vgg11', in_channels, dropout),
         'vgg13': lambda: build_vgg('vgg13', in_channels, dropout),
         'vgg16': lambda: build_vgg('vgg16', in_channels, dropout),
@@ -205,7 +311,12 @@ def build_model(
     if hasattr(model, 'conv1'):
         nn.init.kaiming_normal_(model.conv1.weight, mode='fan_out', nonlinearity='relu')
     elif hasattr(model, 'Conv2d_1a_3x3'):
-        nn.init.kaiming_normal_(model.Conv2d_1a_3x3.weight, mode='fan_out', nonlinearity='relu')
+        first_block = getattr(model, 'Conv2d_1a_3x3')
+        # InceptionV3 first block is usually BasicConv2d with inner .conv
+        if hasattr(first_block, 'conv') and hasattr(first_block.conv, 'weight'):
+            nn.init.kaiming_normal_(first_block.conv.weight, mode='fan_out', nonlinearity='relu')
+        elif hasattr(first_block, 'weight'):
+            nn.init.kaiming_normal_(first_block.weight, mode='fan_out', nonlinearity='relu')
     elif hasattr(model, 'features') and len(model.features) > 0:
         if hasattr(model.features[0], 'weight'):
             nn.init.kaiming_normal_(model.features[0].weight, mode='fan_out', nonlinearity='relu')
@@ -246,3 +357,4 @@ def get_model_info(model: nn.Module) -> Dict[str, Any]:
         'trainable_parameters': trainable_params,
         'model_size_mb': total_params * 4 / (1024 * 1024),  # Assuming float32
     }
+
